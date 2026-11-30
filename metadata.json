@@ -1,0 +1,8 @@
+{
+  "name": "Pdf-to-Ear",
+  "description": "Turn any PDF study guide, paper, or textbook into natural, expressive spoken audio with customizable narrators, accents, and WhatsApp sharing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
