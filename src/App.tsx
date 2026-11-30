@@ -182,7 +182,7 @@ export default function App() {
       } catch {
         // Retry next interval
       }
-    }, 750);
+    }, 450);
 
     return () => clearInterval(timer);
   }, [job, document, narrators, accents, cadences, uiLang]);

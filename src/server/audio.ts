@@ -1,4 +1,3 @@
-import { Mp3Encoder } from '@breezystack/lamejs';
 import { spawn } from 'child_process';
 
 export interface ParsedWav {
@@ -181,12 +180,13 @@ function encodeWithFfmpeg(params: {
   });
 }
 
-function encodeWithLameJs(params: {
+async function encodeWithLameJs(params: {
   pcm: Buffer;
   sampleRate: number;
   numChannels: number;
   kbps: number;
-}): Buffer {
+}): Promise<Buffer> {
+  const { Mp3Encoder } = await import('@breezystack/lamejs');
   const { pcm, sampleRate, numChannels, kbps } = params;
   const alignedBytes = pcm.length - (pcm.length % (2 * numChannels));
   const totalInt16 = alignedBytes / 2;

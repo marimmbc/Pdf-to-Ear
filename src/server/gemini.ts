@@ -2,6 +2,8 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { ExtractedDocument, ExtractedSection } from '../shared/types.ts';
 import { getAccentById, getCadenceById, getNarratorById } from './catalog.ts';
 
+const clientCache = new Map<string, GoogleGenAI>();
+
 function createClient(apiVersion?: string): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -9,7 +11,11 @@ function createClient(apiVersion?: string): GoogleGenAI {
       'GEMINI_API_KEY is missing. Check the Settings > Secrets panel in AI Studio.'
     );
   }
-  return new GoogleGenAI({
+  const cacheKey = `${apiVersion || 'default'}:${apiKey.slice(-6)}`;
+  const existing = clientCache.get(cacheKey);
+  if (existing) return existing;
+
+  const client = new GoogleGenAI({
     apiKey,
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
@@ -18,6 +24,8 @@ function createClient(apiVersion?: string): GoogleGenAI {
       },
     },
   });
+  clientCache.set(cacheKey, client);
+  return client;
 }
 
 function parseRetryDelayMs(message: string): number | null {
@@ -82,7 +90,7 @@ const EXTRACTION_SYSTEM_INSTRUCTION = `You are a meticulous academic editor prep
 
 CRITICAL REQUIREMENTS:
 1. Extract ALL readable content faithfully and completely. NEVER summarize, abridge, skip paragraphs, or leave out examples, definitions, equations, or numbered steps. Every factual point in the source must appear in the output.
-2. Organize the full content sequentially into clean, self-contained reading sections of roughly 120 to 230 words each (around 750 to 1,450 characters) so a voice actor can narrate each section smoothly from start to finish without rushing. If a chapter or topic is longer than 230 words, split it cleanly at paragraph boundaries into consecutive numbered parts (e.g., "Cell Respiration — Part 1", "Cell Respiration — Part 2").
+2. Organize the full content sequentially into clean, self-contained reading sections of roughly 450 to 750 words each so a voice actor can narrate each section smoothly with minimal API overhead. If a chapter or topic is longer than 750 words, split it cleanly at paragraph boundaries into consecutive numbered parts (e.g., "Cell Respiration — Part 1", "Cell Respiration — Part 2").
 3. Format every section's "spokenText" specifically for natural, expressive reading aloud:
    - Use clean punctuation (periods, commas, colons, em-dashes, and question marks) so a skilled human narrator handles stress, emphasis, and breath pauses naturally.
    - Remove raw markdown symbols (*, **, #, backticks), broken line-wrap hyphens (e.g. "infor-\\nmation" -> "information"), and repetitive running headers/footers or isolated page numbers unless requested otherwise.

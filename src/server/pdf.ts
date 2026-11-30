@@ -1,4 +1,3 @@
-import { getDocumentProxy } from 'unpdf';
 import type { ExtractedDocument, ExtractedSection } from '../shared/types.ts';
 
 interface TextLine {
@@ -97,6 +96,11 @@ function isIsolatedPageNumber(lineText: string): boolean {
 function cleanSpokenText(text: string): string {
   return text
     .replace(/\u00a0/g, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/[•▪◦●]/g, ', ')
     .replace(/\s*→\s*/g, ' leads to ')
     .replace(/\s*≈\s*/g, ' approximately ')
@@ -158,6 +162,7 @@ export async function extractDigitalPdfForNarration(params: {
   skipReferences: boolean;
 }): Promise<{ hasSelectableText: boolean; document?: ExtractedDocument }> {
   const { pdfBuffer, filename, skipPageNumbers, skipReferences } = params;
+  const { getDocumentProxy } = await import('unpdf');
   const pdf = await getDocumentProxy(new Uint8Array(pdfBuffer));
   const totalPages = pdf.numPages;
 
@@ -305,8 +310,12 @@ export async function extractDigitalPdfForNarration(params: {
     }
   }
 
-  // Build sections of ~300-460 words grouped under headings to minimize API round-trips
-  const sections: ExtractedSection[] = [];
+  // Build sections of ~600-820 words grouped under headings to cut API round-trips and speed up TTS
+  const MAX_SECTION_WORDS = 820;
+  const TARGET_SUBCHUNK_WORDS = 720;
+  const MIN_STANDALONE_WORDS = 160;
+
+  const rawSections: ExtractedSection[] = [];
   let currentHeading = '';
   let pendingParagraphs: string[] = [];
   let pendingWords = 0;
@@ -315,10 +324,10 @@ export async function extractDigitalPdfForNarration(params: {
     const fullText = paragraphs.join(' ').trim();
     if (!fullText) return;
     const words = fullText.split(/\s+/).filter(Boolean).length;
-    sections.push({
-      id: `sec-${sections.length + 1}`,
-      index: sections.length,
-      heading: heading || `Section ${sections.length + 1}`,
+    rawSections.push({
+      id: `sec-${rawSections.length + 1}`,
+      index: rawSections.length,
+      heading: heading || `Section ${rawSections.length + 1}`,
       spokenText: fullText,
       wordCount: words,
       estimatedSeconds: Math.max(4, Math.round((words / 145) * 60)),
@@ -331,7 +340,7 @@ export async function extractDigitalPdfForNarration(params: {
     const joinedAll = pendingParagraphs.join(' ');
     const totalW = joinedAll.split(/\s+/).filter(Boolean).length;
 
-    if (totalW <= 470) {
+    if (totalW <= MAX_SECTION_WORDS) {
       pushSection(currentHeading, pendingParagraphs);
     } else {
       const subChunks: string[][] = [];
@@ -339,10 +348,10 @@ export async function extractDigitalPdfForNarration(params: {
       let curW = 0;
 
       for (const p of pendingParagraphs) {
-        const subParts = splitLongParagraph(p, 380);
+        const subParts = splitLongParagraph(p, TARGET_SUBCHUNK_WORDS);
         for (const sp of subParts) {
           const w = sp.split(/\s+/).filter(Boolean).length;
-          if (curW > 0 && curW + w > 430) {
+          if (curW > 0 && curW + w > TARGET_SUBCHUNK_WORDS) {
             subChunks.push(cur);
             cur = [sp];
             curW = w;
@@ -355,7 +364,7 @@ export async function extractDigitalPdfForNarration(params: {
       if (cur.length > 0) subChunks.push(cur);
 
       subChunks.forEach((chunk, idx) => {
-        const baseTitle = currentHeading || `Section ${sections.length + 1}`;
+        const baseTitle = currentHeading || `Section ${rawSections.length + 1}`;
         const partHeading =
           subChunks.length > 1 ? `${baseTitle} (${idx + 1}/${subChunks.length})` : baseTitle;
         pushSection(partHeading, chunk);
@@ -378,12 +387,35 @@ export async function extractDigitalPdfForNarration(params: {
       const w = block.text.split(/\s+/).filter(Boolean).length;
       pendingParagraphs.push(block.text);
       pendingWords += w;
-      if (pendingWords >= 420 && !currentHeading) {
+      if (pendingWords >= TARGET_SUBCHUNK_WORDS && !currentHeading) {
         flushHeadingGroup();
       }
     }
   }
   flushHeadingGroup();
+
+  // Merge consecutive short sections so we minimize TTS API round-trips without losing headings
+  const sections: ExtractedSection[] = [];
+  for (const sec of rawSections) {
+    const prev = sections[sections.length - 1];
+    if (
+      prev &&
+      (prev.wordCount < MIN_STANDALONE_WORDS || sec.wordCount < MIN_STANDALONE_WORDS) &&
+      prev.wordCount + sec.wordCount <= MAX_SECTION_WORDS
+    ) {
+      const mergedText = `${prev.spokenText} ... ${sec.heading}. ${sec.spokenText}`.trim();
+      const mergedWords = mergedText.split(/\s+/).filter(Boolean).length;
+      prev.spokenText = mergedText;
+      prev.wordCount = mergedWords;
+      prev.estimatedSeconds = Math.max(4, Math.round((mergedWords / 145) * 60));
+    } else {
+      sections.push({
+        ...sec,
+        id: `sec-${sections.length + 1}`,
+        index: sections.length,
+      });
+    }
+  }
 
   if (sections.length === 0) {
     return { hasSelectableText: false };
@@ -417,5 +449,69 @@ export async function extractDigitalPdfForNarration(params: {
       estimatedSeconds: totalSeconds,
       sections,
     },
+  };
+}
+
+export function structurePlainTextForNarration(text: string, title?: string): ExtractedDocument {
+  const normalized = text
+    .replace(/\r\n/g, '\n')
+    .replace(/([A-Za-zÀ-ÿ])-\n([A-Za-zÀ-ÿ])/g, '$1$2')
+    .trim();
+
+  const rawParagraphs = normalized
+    .split(/\n{2,}/)
+    .map((p) => cleanSpokenText(p.replace(/\n+/g, ' ')))
+    .filter(Boolean);
+
+  const MAX_WORDS = 780;
+  const sections: ExtractedSection[] = [];
+  let currentHeading = title?.trim() || 'Study Notes';
+  let currentParts: string[] = [];
+  let currentWords = 0;
+
+  const flush = () => {
+    if (currentParts.length === 0) return;
+    const joined = currentParts.join(' ').trim();
+    const words = joined.split(/\s+/).filter(Boolean).length;
+    sections.push({
+      id: `sec-${sections.length + 1}`,
+      index: sections.length,
+      heading:
+        sections.length === 0
+          ? currentHeading
+          : `${title?.trim() || 'Study Notes'} (${sections.length + 1})`,
+      spokenText: joined,
+      wordCount: words,
+      estimatedSeconds: Math.max(4, Math.round((words / 145) * 60)),
+    });
+    currentParts = [];
+    currentWords = 0;
+  };
+
+  for (const para of rawParagraphs) {
+    const subParts = splitLongParagraph(para, 650);
+    for (const sp of subParts) {
+      const w = sp.split(/\s+/).filter(Boolean).length;
+      if (currentWords > 0 && currentWords + w > MAX_WORDS) {
+        flush();
+      }
+      currentParts.push(sp);
+      currentWords += w;
+    }
+  }
+  flush();
+
+  const safeTitle = title?.trim() || 'Study Notes';
+  const totalWords = sections.reduce((s, item) => s + item.wordCount, 0);
+  const totalSeconds = sections.reduce((s, item) => s + item.estimatedSeconds, 0);
+
+  return {
+    title: safeTitle,
+    filename: `${safeTitle}.txt`,
+    detectedLanguage: detectLanguage(normalized.slice(0, 1500)),
+    pageCountEstimate: Math.max(1, Math.ceil(totalWords / 350)),
+    wordCount: totalWords,
+    estimatedSeconds: totalSeconds,
+    sections,
   };
 }

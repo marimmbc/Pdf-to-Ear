@@ -20,11 +20,13 @@ import {
 } from './src/server/catalog.ts';
 import {
   extractPdfForNarration,
-  extractTextForNarration,
   synthesizePreviewClip,
   synthesizeSpeechClip,
 } from './src/server/gemini.ts';
-import { extractDigitalPdfForNarration } from './src/server/pdf.ts';
+import {
+  extractDigitalPdfForNarration,
+  structurePlainTextForNarration,
+} from './src/server/pdf.ts';
 import type {
   BotConfig,
   ExtractedDocument,
@@ -90,6 +92,7 @@ interface InternalJob {
 }
 
 const jobs = new Map<string, InternalJob>();
+const previewCache = new Map<string, { audioBase64: string; durationSeconds: number }>();
 
 interface ExtractJob {
   status: 'processing' | 'completed' | 'failed';
@@ -158,55 +161,88 @@ function sendRangeAwareAudio(
   res.send(buffer);
 }
 
+function recalculateJobTimings(job: InternalJob) {
+  let cumulativeStart = 0;
+  let completedCount = 0;
+
+  for (let i = 0; i < job.rawSections.length; i++) {
+    const secState = job.state.sections[i];
+    if (secState.status === 'ready') {
+      secState.startTimeSeconds = Number(cumulativeStart.toFixed(2));
+      cumulativeStart +=
+        secState.durationSeconds + (i < job.rawSections.length - 1 ? job.pauseMs / 1000 : 0);
+      completedCount++;
+    }
+  }
+
+  job.state.completedSections = completedCount;
+  job.state.totalDurationSeconds = Number(cumulativeStart.toFixed(2));
+}
+
 async function processJobQueue(jobId: string) {
   const job = jobs.get(jobId);
   if (!job) return;
 
   job.state.status = 'processing';
   job.state.error = undefined;
-  let cumulativeStart = 0;
 
-  try {
-    for (let i = 0; i < job.rawSections.length; i++) {
-      const sec = job.rawSections[i];
-      const secState = job.state.sections[i];
+  const pendingIndices: number[] = [];
+  for (let i = 0; i < job.rawSections.length; i++) {
+    const secState = job.state.sections[i];
+    if (secState.status === 'ready' && job.sectionWavBuffers.has(i)) {
+      continue;
+    }
+    pendingIndices.push(i);
+  }
+  recalculateJobTimings(job);
 
-      if (secState.status === 'ready' && job.sectionWavBuffers.has(i)) {
-        secState.startTimeSeconds = Number(cumulativeStart.toFixed(2));
-        cumulativeStart +=
-          secState.durationSeconds + (i < job.rawSections.length - 1 ? job.pauseMs / 1000 : 0);
-        continue;
-      }
+  const concurrency = job.state.ttsEngine === 'standard' ? 3 : 1;
+  let cursor = 0;
+  let firstError: unknown = null;
 
-      if (job.state.ttsEngine === 'expressive' && i > 0) {
+  const runWorker = async () => {
+    while (cursor < pendingIndices.length && !firstError) {
+      const myPos = cursor++;
+      const idx = pendingIndices[myPos];
+      const sec = job.rawSections[idx];
+      const secState = job.state.sections[idx];
+
+      if (job.state.ttsEngine === 'expressive' && myPos > 0) {
         await new Promise((resolve) => setTimeout(resolve, 1200));
       }
 
       secState.status = 'synthesizing';
       secState.error = undefined;
 
-      const wavBuffer = await synthesizeSpeechClip({
-        text: sec.spokenText,
-        heading: sec.heading,
-        includeHeading: job.includeHeadings,
-        voiceId: job.state.voiceId,
-        accentId: job.state.accentId,
-        cadenceId: job.state.cadenceId,
-        ttsEngine: job.state.ttsEngine,
-      });
+      try {
+        const wavBuffer = await synthesizeSpeechClip({
+          text: sec.spokenText,
+          heading: sec.heading,
+          includeHeading: job.includeHeadings,
+          voiceId: job.state.voiceId,
+          accentId: job.state.accentId,
+          cadenceId: job.state.cadenceId,
+          ttsEngine: job.state.ttsEngine,
+        });
 
-      const duration = getWavDurationSeconds(wavBuffer);
-      const sectionMp3 = await convertWavToMp3(wavBuffer);
-      job.sectionWavBuffers.set(i, wavBuffer);
-      job.sectionMp3Buffers.set(i, sectionMp3);
+        job.sectionWavBuffers.set(idx, wavBuffer);
+        secState.status = 'ready';
+        secState.durationSeconds = getWavDurationSeconds(wavBuffer);
+        recalculateJobTimings(job);
+      } catch (err) {
+        secState.status = 'error';
+        secState.error = err instanceof Error ? err.message : 'Audio synthesis failed.';
+        if (!firstError) firstError = err;
+      }
+    }
+  };
 
-      secState.status = 'ready';
-      secState.durationSeconds = duration;
-      secState.startTimeSeconds = Number(cumulativeStart.toFixed(2));
-      cumulativeStart += duration + (i < job.rawSections.length - 1 ? job.pauseMs / 1000 : 0);
+  try {
+    const workerCount = Math.min(concurrency, Math.max(1, pendingIndices.length));
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
-      job.state.completedSections = job.state.sections.filter((s) => s.status === 'ready').length;
-      job.state.totalDurationSeconds = Number(cumulativeStart.toFixed(2));
+    if (firstError) {
+      throw firstError;
     }
 
     const orderedWavBuffers = job.rawSections.map((_, idx) => {
@@ -221,6 +257,7 @@ async function processJobQueue(jobId: string) {
     );
     job.fullBuffer = mp3Buffer;
     job.sectionWavBuffers.clear();
+    job.sectionMp3Buffers.clear();
     job.state.totalDurationSeconds = durationSeconds;
     job.state.completedSections = job.rawSections.length;
     job.state.status = 'completed';
@@ -228,11 +265,6 @@ async function processJobQueue(jobId: string) {
     const message = err instanceof Error ? err.message : 'Audio synthesis failed.';
     job.state.status = 'failed';
     job.state.error = message;
-    const active = job.state.sections.find((s) => s.status === 'synthesizing');
-    if (active) {
-      active.status = 'error';
-      active.error = message;
-    }
   }
 }
 
@@ -310,18 +342,42 @@ async function startServer() {
   app.post('/api/voices/preview', async (req, res) => {
     try {
       const { voiceId, accentId, cadenceId, ttsEngine } = req.body ?? {};
+      const resolvedVoice = String(voiceId || NARRATORS[0].id);
+      const resolvedAccent = String(accentId || ACCENTS[0].id);
+      const resolvedCadence = String(cadenceId || CADENCES[0].id);
       const engine: TtsEngineMode = ttsEngine === 'standard' ? 'standard' : 'expressive';
+      const cacheKey = `${resolvedVoice}|${resolvedAccent}|${resolvedCadence}|${engine}`;
+
+      const cached = previewCache.get(cacheKey);
+      if (cached) {
+        res.json({
+          mimeType: 'audio/mpeg',
+          audioBase64: cached.audioBase64,
+          durationSeconds: cached.durationSeconds,
+        });
+        return;
+      }
+
       const wavBuffer = await synthesizePreviewClip({
-        voiceId: String(voiceId || NARRATORS[0].id),
-        accentId: String(accentId || ACCENTS[0].id),
-        cadenceId: String(cadenceId || CADENCES[0].id),
+        voiceId: resolvedVoice,
+        accentId: resolvedAccent,
+        cadenceId: resolvedCadence,
         ttsEngine: engine,
       });
       const mp3Buffer = await convertWavToMp3(wavBuffer);
+      const audioBase64 = mp3Buffer.toString('base64');
+      const durationSeconds = getWavDurationSeconds(wavBuffer);
+
+      if (previewCache.size >= 50) {
+        const oldestKey = previewCache.keys().next().value;
+        if (oldestKey) previewCache.delete(oldestKey);
+      }
+      previewCache.set(cacheKey, { audioBase64, durationSeconds });
+
       res.json({
         mimeType: 'audio/mpeg',
-        audioBase64: mp3Buffer.toString('base64'),
-        durationSeconds: getWavDurationSeconds(wavBuffer),
+        audioBase64,
+        durationSeconds,
       });
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
@@ -405,10 +461,10 @@ async function startServer() {
       }
 
       if (typeof req.body?.text === 'string' && req.body.text.trim().length > 0) {
-        const extracted = await extractTextForNarration({
-          text: req.body.text,
-          title: typeof req.body.title === 'string' ? req.body.title : undefined,
-        });
+        const extracted = structurePlainTextForNarration(
+          req.body.text,
+          typeof req.body.title === 'string' ? req.body.title : undefined
+        );
         res.json({ status: 'completed', document: extracted });
         return;
       }
@@ -519,19 +575,29 @@ async function startServer() {
     res.json(job.state);
   });
 
-  app.get('/api/jobs/:jobId/section/:index.mp3', (req, res) => {
-    const job = jobs.get(req.params.jobId);
-    const index = parseInt(req.params.index, 10);
-    if (!job || Number.isNaN(index)) {
-      res.status(404).json({ error: 'Audio section not found.' });
-      return;
+  app.get('/api/jobs/:jobId/section/:index.mp3', async (req, res) => {
+    try {
+      const job = jobs.get(req.params.jobId);
+      const index = parseInt(req.params.index, 10);
+      if (!job || Number.isNaN(index)) {
+        res.status(404).json({ error: 'Audio section not found.' });
+        return;
+      }
+      let buf = job.sectionMp3Buffers.get(index);
+      if (!buf) {
+        const wavBuf = job.sectionWavBuffers.get(index);
+        if (!wavBuf) {
+          res.status(404).json({ error: 'Section audio is not ready yet.' });
+          return;
+        }
+        buf = await convertWavToMp3(wavBuf);
+        job.sectionMp3Buffers.set(index, buf);
+      }
+      sendRangeAwareAudio(req, res, buf, 'audio/mpeg');
+    } catch (err) {
+      const { status, message } = formatErrorStatus(err);
+      res.status(status).json({ error: message });
     }
-    const buf = job.sectionMp3Buffers.get(index);
-    if (!buf) {
-      res.status(404).json({ error: 'Section audio is not ready yet.' });
-      return;
-    }
-    sendRangeAwareAudio(req, res, buf, 'audio/mpeg');
   });
 
   app.get('/api/jobs/:jobId/full.mp3', (req, res) => {
@@ -627,24 +693,42 @@ async function startServer() {
 
         const jobId = crypto.randomUUID();
         const cadence = getCadenceById(botConfig.defaultCadenceId);
-        const clips: Buffer[] = [];
-        for (let i = 0; i < extracted.sections.length; i++) {
-          const sec = extracted.sections[i];
-          if (botConfig.ttsEngine === 'expressive' && i > 0) {
-            await new Promise((resolve) => setTimeout(resolve, 1200));
+        const clips = new Array<Buffer>(extracted.sections.length);
+        const waConcurrency = botConfig.ttsEngine === 'standard' ? 3 : 1;
+        let waCursor = 0;
+        let waError: unknown = null;
+
+        const runWaWorker = async () => {
+          while (waCursor < extracted.sections.length && !waError) {
+            const idx = waCursor++;
+            const sec = extracted.sections[idx];
+            if (botConfig.ttsEngine === 'expressive' && idx > 0) {
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+            }
+            try {
+              clips[idx] = await synthesizeSpeechClip({
+                text: sec.spokenText,
+                heading: sec.heading,
+                includeHeading: botConfig.includeHeadings,
+                voiceId: matchedVoice,
+                accentId: matchedAccent,
+                cadenceId: cadence.id,
+                ttsEngine: botConfig.ttsEngine,
+              });
+            } catch (err) {
+              if (!waError) waError = err;
+            }
           }
-          clips.push(
-            await synthesizeSpeechClip({
-              text: sec.spokenText,
-              heading: sec.heading,
-              includeHeading: botConfig.includeHeadings,
-              voiceId: matchedVoice,
-              accentId: matchedAccent,
-              cadenceId: cadence.id,
-              ttsEngine: botConfig.ttsEngine,
-            })
-          );
-        }
+        };
+
+        await Promise.all(
+          Array.from(
+            { length: Math.min(waConcurrency, Math.max(1, extracted.sections.length)) },
+            () => runWaWorker()
+          )
+        );
+        if (waError) throw waError;
+
         const { mp3Buffer: fullMp3, durationSeconds } = await stitchWavBuffersToMp3(
           clips,
           cadence.pauseMs
@@ -721,11 +805,18 @@ async function startServer() {
   );
 
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    const vitePromise = createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
